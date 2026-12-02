@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>uassistReturnedAt__c</fullName>
+    <description>UDC-5953. eventTimestamp of the last nucleus.uassistOrder.returned event applied to this order. Older events are ignored.</description>
+    <externalId>false</externalId>
+    <inlineHelpText>When the last Return to uAssist / Return to CRB from Nucleus was saved.</inlineHelpText>
+    <label>uAssist Returned At</label>
+    <required>false</required>
+    <trackTrending>false</trackTrending>
+    <type>DateTime</type>
+</CustomField>

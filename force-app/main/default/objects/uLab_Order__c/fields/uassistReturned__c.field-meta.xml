@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>uassistReturned__c</fullName>
+    <defaultValue>false</defaultValue>
+    <description>UDC-5953. Set by the nucleus.uassistOrder.returned event: true = case returned to uAssist, false = returned to CRB. Set on both the uAssist order and the aligner order.</description>
+    <externalId>false</externalId>
+    <inlineHelpText>Checked when the case was returned to uAssist; unchecked when it was returned to CRB (from Nucleus).</inlineHelpText>
+    <label>uAssist Returned</label>
+    <trackTrending>false</trackTrending>
+    <type>Checkbox</type>
+</CustomField>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Clinical_View_Url__c</fullName>
+    <description>payload.clinicalViewUrl (https only).</description>
+    <externalId>false</externalId>
+    <label>Clinical View URL</label>
+    <length>2000</length>
+    <visibleLines>5</visibleLines>
+    <type>LongTextArea</type>
+</CustomField>
