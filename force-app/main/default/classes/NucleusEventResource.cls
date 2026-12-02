@@ -6,7 +6,8 @@
  * Body: the EventBridge Detail ({id, timestamp, eventType, source, message, userContext, payload, priority})
  * or the full EventBridge event (its "detail" object is unwrapped).
  * Response: {"outcome": ..., "message": ..., "eventLogId": ...} with the HTTP status of the outcome
- * (200 processed / duplicate / stale_ignored, 400 invalid, 404 order_not_found, 422 ambiguous_order, 500 error).
+ * (200 processed / duplicate / stale_ignored, 400 invalid, 409 order_not_found / concurrent_delivery,
+ * 422 ambiguous_order, 500 error). EventBridge retries 409 and 5xx. See README.md for the full contract.
  */
 @RestResource(urlMapping='/nucleus/events/*')
 global with sharing class NucleusEventResource {

@@ -10,6 +10,8 @@
  *
  * Duplicate check: Nucleus_Event__c.Event_Key__c = eventType + '|' + payload.messageEventId (unique).
  * Rows in Processed / Stale Ignored are terminal; Order Not Found / Failed rows are processed again.
+ * A first delivery claims the key by inserting its log row before any side effect, so a concurrent
+ * delivery of the same event fails on the unique key instead of updating the row and emailing twice.
  *
  * Sharing: "without sharing" and explicit SYSTEM_MODE database operations, because the integration
  * user must locate and update any uLab_Order__c by orderId__c regardless of record ownership, the same
@@ -27,6 +29,7 @@ public without sharing class NucleusEventService {
     public static final String OUTCOME_INVALID = 'invalid';
     public static final String OUTCOME_ORDER_NOT_FOUND = 'order_not_found';
     public static final String OUTCOME_AMBIGUOUS = 'ambiguous_order';
+    public static final String OUTCOME_CONCURRENT = 'concurrent_delivery';
     public static final String OUTCOME_ERROR = 'error';
 
     public static final String STATUS_PROCESSED = 'Processed';
@@ -41,6 +44,10 @@ public without sharing class NucleusEventService {
         '^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(\\.\\d+)?(Z|[+-]\\d{2}:?\\d{2})$');
     private static final Pattern SAFE_HTTPS_URL = Pattern.compile('^https://[^\\s"\'<>`]+$');
     private static final Pattern EMAIL_ADDRESS = Pattern.compile('^[^\\s@,;<>"]+@[^\\s@,;<>"]+\\.[^\\s@,;<>"]+$');
+    // Envelope timestamps at or above this value are epoch milliseconds (as seconds they would be past year 5000).
+    private static final Long MILLIS_THRESHOLD = 100000000000L;
+    // Latest value a Salesforce Date/Time field accepts.
+    private static final Long MAX_EPOCH_MILLIS = Datetime.newInstanceGmt(4000, 12, 31, 23, 59, 59).getTime();
 
     /** Emails handed to Messaging.sendEmail in this transaction (assertions in tests). */
     @TestVisible
@@ -49,6 +56,17 @@ public without sharing class NucleusEventService {
     /** Test seam: makes the email send fail so the rollback / Failed / redelivery path can be tested. */
     @TestVisible
     static Boolean simulateSendFailure = false;
+
+    /**
+     * Test seam: status of a row with the same Event_Key__c that a concurrent delivery commits right after
+     * this delivery found no row (a real race cannot be produced inside one Apex test transaction).
+     */
+    @TestVisible
+    static String simulateConcurrentCommitStatus;
+
+    /** Test seam: a DUPLICATE_VALUE DmlException raised by other DML while processing (e.g. order automation). */
+    @TestVisible
+    static Boolean simulateUnrelatedDuplicateValue = false;
 
     /** Outcome of one delivery; NucleusEventResource maps it to the HTTP response. */
     public class Result {
@@ -116,19 +134,24 @@ public without sharing class NucleusEventService {
                     'Event ' + event.eventKey + ' was already processed (' + existing[0].Status__c + ').',
                     existing[0].Id);
             }
+            if (existing.isEmpty() && Test.isRunningTest() && simulateConcurrentCommitStatus != null) {
+                Nucleus_Event__c concurrent = newLog(event);
+                concurrent.Status__c = simulateConcurrentCommitStatus;
+                Database.insert(concurrent, true, AccessLevel.SYSTEM_MODE);
+            }
+            if (existing.isEmpty()) {
+                Result concurrentResult = claim(event);
+                if (concurrentResult != null) {
+                    return concurrentResult;
+                }
+            }
             if (event.eventType == EVENT_ORDER_RETURNED) {
                 return processReturned(event);
             }
             return processMessage(event);
-        } catch (DmlException e) {
-            Database.rollback(sp);
-            if (isDuplicateKey(e)) {
-                Id logId = findLogId(event.eventKey);
-                return new Result(200, OUTCOME_DUPLICATE,
-                    'Event ' + event.eventKey + ' is being processed by a concurrent delivery.', logId);
-            }
-            return fail(event, e);
         } catch (Exception e) {
+            // Includes any DUPLICATE_VALUE raised by other DML (for example order automation): that is a
+            // processing failure to retry and diagnose, never a redelivery.
             Database.rollback(sp);
             return fail(event, e);
         }
@@ -159,7 +182,7 @@ public without sharing class NucleusEventService {
         event.rawBody = body;
         event.eventType = asString(detail.get('eventType'));
         event.envelopeId = asString(detail.get('id'));
-        event.envelopeTime = epochSecondsToDatetime(detail.get('timestamp'));
+        event.envelopeTime = epochToDatetime(detail.get('timestamp'));
         if (String.isBlank(event.eventType)) {
             throw new InvalidPayloadException('Missing eventType.');
         }
@@ -263,6 +286,12 @@ public without sharing class NucleusEventService {
             return new Result(200, OUTCOME_STALE, log.Status_Detail__c, log.Id);
         }
 
+        if (Test.isRunningTest() && simulateUnrelatedDuplicateValue) {
+            Database.insert(new List<Nucleus_Event__c>{
+                new Nucleus_Event__c(Event_Key__c = 'test|unrelated-duplicate', Status__c = STATUS_FAILED),
+                new Nucleus_Event__c(Event_Key__c = 'test|unrelated-duplicate', Status__c = STATUS_FAILED)
+            }, true, AccessLevel.SYSTEM_MODE);
+        }
         target.uassistReturned__c = event.returnedValue;
         target.uassistReturnedAt__c = event.eventTimestamp;
         Database.update(target, true, AccessLevel.SYSTEM_MODE);
@@ -472,23 +501,49 @@ public without sharing class NucleusEventService {
         return new Result(500, OUTCOME_ERROR, detail, logId);
     }
 
+    /**
+     * Inserts (never upserts) the event's log row before any side effect. When another delivery of the same
+     * event committed its row after this one found none, the unique Event_Key__c rejects the insert:
+     * a terminal row is a duplicate (200); otherwise the other delivery failed or is pending, so the sender
+     * retries (409). Returns null when this delivery owns the key.
+     */
+    private static Result claim(NucleusEvent event) {
+        Nucleus_Event__c claimRow = newLog(event);
+        // Only committed together with the final status; a rollback removes it.
+        claimRow.Status__c = STATUS_FAILED;
+        try {
+            Database.insert(claimRow, true, AccessLevel.SYSTEM_MODE);
+            return null;
+        } catch (DmlException e) {
+            if (!isDuplicateKey(e)) {
+                throw e;
+            }
+        }
+        List<Nucleus_Event__c> current = [
+            SELECT Id, Status__c FROM Nucleus_Event__c
+            WHERE Event_Key__c = :event.eventKey
+            WITH SYSTEM_MODE
+            LIMIT 1 FOR UPDATE
+        ];
+        if (!current.isEmpty() && TERMINAL_STATUSES.contains(current[0].Status__c)) {
+            return new Result(200, OUTCOME_DUPLICATE,
+                'Event ' + event.eventKey + ' was processed by a concurrent delivery (' + current[0].Status__c + ').',
+                current[0].Id);
+        }
+        return new Result(409, OUTCOME_CONCURRENT,
+            'Event ' + event.eventKey + ' was received by a concurrent delivery that did not complete; retry.',
+            current.isEmpty() ? null : current[0].Id);
+    }
+
+    /** Only used around the claim insert, where Event_Key__c is the only unique field written. */
     private static Boolean isDuplicateKey(DmlException e) {
         for (Integer i = 0; i < e.getNumDml(); i++) {
             StatusCode code = e.getDmlType(i);
-            // Event_Key__c is the only unique field written in this transaction; the platform message
-            // does not always name the field, so the status code alone identifies the duplicate key.
             if (code == StatusCode.DUPLICATE_VALUE || code == StatusCode.DUPLICATE_EXTERNAL_ID) {
                 return true;
             }
         }
         return false;
-    }
-
-    private static Id findLogId(String eventKey) {
-        List<Nucleus_Event__c> rows = [
-            SELECT Id FROM Nucleus_Event__c WHERE Event_Key__c = :eventKey WITH SYSTEM_MODE LIMIT 1
-        ];
-        return rows.isEmpty() ? null : rows[0].Id;
     }
 
     // ------------------------------------------------------------------ value helpers
@@ -530,11 +585,21 @@ public without sharing class NucleusEventService {
         return value.length() > max ? value.left(max) : value;
     }
 
-    private static Datetime epochSecondsToDatetime(Object value) {
-        if (value instanceof Integer || value instanceof Long || value instanceof Decimal) {
-            return Datetime.newInstance(Long.valueOf(asString(value).substringBefore('.')) * 1000L);
+    /**
+     * Envelope timestamp: epoch seconds (as documented), or epoch milliseconds when the value is too large to
+     * be seconds. Values outside what a Date/Time field stores are rejected instead of failing the log upsert.
+     */
+    private static Datetime epochToDatetime(Object value) {
+        if (!(value instanceof Integer || value instanceof Long || value instanceof Decimal)) {
+            return null;
         }
-        return null;
+        Long raw = Long.valueOf(asString(value).substringBefore('.'));
+        Long millis = raw >= MILLIS_THRESHOLD ? raw : raw * 1000L;
+        if (raw < 0 || millis > MAX_EPOCH_MILLIS) {
+            throw new InvalidPayloadException(
+                'timestamp must be epoch seconds or milliseconds within the supported date range.');
+        }
+        return Datetime.newInstance(millis);
     }
 
     /** Parses yyyy-MM-ddTHH:mm:ss[.fff](Z|+hh:mm|+hhmm); null when the value is not a valid date-time. */

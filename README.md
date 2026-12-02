@@ -14,7 +14,7 @@ AWS routing is UDC-6009 (not in this repository). This document is the contract 
 - **URL:** `POST https://<my-domain>/services/apexrest/nucleus/events`
   - QA: `https://ulab--staging.sandbox.my.salesforce.com/services/apexrest/nucleus/events`
 - **Auth:** OAuth as the integration user (`API User`), same connection used for the existing `nucleus.uassistOrder.statusChanged` updates. Assign permission set `Nucleus_Event_Integration` (Apex class access). The real gate is the OAuth token: `API User` has the uLab SysAdmin profile, and the service runs in system mode, so whoever holds that token can send these emails and set `uassistReturned__c` on any order.
-- **Body:** the EventBridge `detail` object as published by Nucleus (`{ id, timestamp, eventType, source, message, userContext, payload, priority }`). A full EventBridge event (with a `detail` object) is also accepted and unwrapped.
+- **Body:** the EventBridge `detail` object as published by Nucleus (`{ id, timestamp, eventType, source, message, userContext, payload, priority }`). A full EventBridge event (with a `detail` object) is also accepted and unwrapped. `timestamp` is epoch seconds; a value of 100000000000 or more is read as epoch milliseconds, and a negative value or one past year 4000 is rejected with 400.
 - **Header:** `Content-Type: application/json`.
 - **Case:** `eventType` must match exactly (`nucleus.message.created`, `nucleus.uassistOrder.returned`); any other value or casing is rejected with 400.
 
@@ -29,8 +29,9 @@ Body: `{ "outcome": "...", "message": "...", "eventLogId": "..." }`
 | 200 | `stale_ignored` | Returned event older than the one already applied to that order. Field untouched. | No |
 | 400 | `invalid` | Malformed JSON, unsupported `eventType`, missing required fields, or a malformed `receiverEmail` address. Nothing stored. | No |
 | 409 | `order_not_found` | Returned event for an `orderId__c` that does not exist in Salesforce yet. Logged as `Order Not Found`; EventBridge retries, and the event is applied once the order syncs. If it never syncs, it ends in the dead-letter queue. | Yes |
+| 409 | `concurrent_delivery` | Another delivery of the same `eventType` + `payload.messageEventId` arrived at the same time and has not completed. Nothing done; the retry is answered `duplicate` or processed. | Yes |
 | 422 | `ambiguous_order` | More than one order has that `orderId__c`. Logged as `Failed`. | No |
-| 500 | `error` | Unexpected failure (for example the email could not be sent). Nothing applied; logged as `Failed`. | Yes |
+| 500 | `error` | Unexpected failure (for example the email could not be sent, or a database error during processing, including a duplicate-value error raised by order automation). Nothing applied; logged as `Failed`. | Yes |
 
 ## Rules
 

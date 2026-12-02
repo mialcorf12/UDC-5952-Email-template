@@ -719,4 +719,89 @@ private class NucleusEventServiceTest {
         assertInvalid(envelope(MESSAGE_CREATED, p), 'blank receiverEmail');
         Assert.areEqual(0, Limits.getEmailInvocations());
     }
+
+    // ------------------------------------------------- review findings (R3-001 .. R3-003)
+
+    @isTest
+    static void concurrentDeliveryCommittedFirst_isDuplicate_andSendsNoSecondEmail() {
+        // Another delivery of the same event commits its Processed row after this one read "no row yet".
+        NucleusEventService.simulateConcurrentCommitStatus = 'Processed';
+        Response r = post(envelope(MESSAGE_CREATED,
+            messagePayload('31060', 'Message from Communication System', UASSIST_GROUP)));
+        NucleusEventService.simulateConcurrentCommitStatus = null;
+
+        Assert.areEqual(200, r.statusCode, r.message);
+        Assert.areEqual('duplicate', r.outcome, r.message);
+        Assert.areEqual(0, NucleusEventService.sentEmails.size(), 'No second email');
+        Assert.areEqual(0, Limits.getEmailInvocations(), 'No sendEmail call');
+        List<Nucleus_Event__c> rows = logs();
+        Assert.areEqual(1, rows.size());
+        Assert.areEqual((String) rows[0].Id, r.eventLogId);
+        Assert.areEqual('Processed', rows[0].Status__c, 'The concurrent row is not overwritten');
+    }
+
+    @isTest
+    static void concurrentDeliveryNotTerminal_returns409SoEventBridgeRetries() {
+        NucleusEventService.simulateConcurrentCommitStatus = 'Order Not Found';
+        Response r = post(envelope(RETURNED,
+            returnedPayload(RETURN_UASSIST_NUCLEUS_ID, true, '2026-11-26T20:32:43+00:00')));
+        NucleusEventService.simulateConcurrentCommitStatus = null;
+
+        Assert.areEqual(409, r.statusCode, r.message);
+        Assert.areEqual('concurrent_delivery', r.outcome, r.message);
+        Assert.isFalse(order(RETURN_UASSIST_NUCLEUS_ID).uassistReturned__c, 'Order untouched');
+        List<Nucleus_Event__c> rows = logs();
+        Assert.areEqual(1, rows.size());
+        Assert.areEqual('Order Not Found', rows[0].Status__c, 'The concurrent row is not overwritten');
+    }
+
+    @isTest
+    static void duplicateValueFromOtherDml_returns500AndLogsFailed_notDuplicate() {
+        // A DUPLICATE_VALUE raised while processing (for example by order automation) is not a redelivery.
+        NucleusEventService.simulateUnrelatedDuplicateValue = true;
+        Response r = post(envelope(RETURNED,
+            returnedPayload(RETURN_UASSIST_NUCLEUS_ID, true, '2026-11-26T20:32:43+00:00')));
+        NucleusEventService.simulateUnrelatedDuplicateValue = false;
+
+        Assert.areEqual(500, r.statusCode, r.message);
+        Assert.areEqual('error', r.outcome, r.message);
+        Assert.isFalse(order(RETURN_UASSIST_NUCLEUS_ID).uassistReturned__c, 'Order untouched');
+        List<Nucleus_Event__c> rows = logs();
+        Assert.areEqual(1, rows.size(), 'Only the Failed row; the simulated rows were rolled back');
+        Assert.areEqual('Failed', rows[0].Status__c);
+        Assert.areEqual((String) rows[0].Id, r.eventLogId);
+        Assert.isTrue(rows[0].Status_Detail__c.contains('DUPLICATE_VALUE'), rows[0].Status_Detail__c);
+    }
+
+    @isTest
+    static void millisecondEnvelopeTimestamp_isAccepted() {
+        Map<String, Object> detail = envelope(MESSAGE_CREATED,
+            messagePayload('31070', 'Message from Communication System', UASSIST_GROUP));
+        detail.put('timestamp', 1764150000123L);
+        Response r = post(detail);
+
+        Assert.areEqual(200, r.statusCode, r.message);
+        Assert.areEqual('processed', r.outcome, r.message);
+        Assert.areEqual(1, NucleusEventService.sentEmails.size());
+        Assert.areEqual(Datetime.newInstance(1764150000123L), logs()[0].Event_Timestamp__c);
+    }
+
+    @isTest
+    static void secondsEnvelopeTimestamp_isStillReadAsSeconds() {
+        Response r = post(envelope(MESSAGE_CREATED,
+            messagePayload('31071', 'Message from Communication System', UASSIST_GROUP)));
+
+        Assert.areEqual('processed', r.outcome, r.message);
+        Assert.areEqual(Datetime.newInstance(1764150000L * 1000L), logs()[0].Event_Timestamp__c);
+    }
+
+    @isTest
+    static void outOfRangeEnvelopeTimestamp_is400() {
+        Map<String, Object> detail = envelope(MESSAGE_CREATED,
+            messagePayload('31072', 'Message from Communication System', UASSIST_GROUP));
+        detail.put('timestamp', 999999999999999L);
+        assertInvalid(detail, 'timestamp beyond the supported date range');
+        detail.put('timestamp', -1);
+        assertInvalid(detail, 'negative timestamp');
+    }
 }
