@@ -783,7 +783,32 @@ private class NucleusEventServiceTest {
         Assert.areEqual(200, r.statusCode, r.message);
         Assert.areEqual('processed', r.outcome, r.message);
         Assert.areEqual(1, NucleusEventService.sentEmails.size());
+        Assert.areEqual(1, Limits.getEmailInvocations());
         Assert.areEqual(Datetime.newInstance(1764150000123L), logs()[0].Event_Timestamp__c);
+    }
+
+    @isTest
+    static void envelopeTimestampAtMillisThreshold_isMilliseconds() {
+        Map<String, Object> detail = envelope(MESSAGE_CREATED,
+            messagePayload('31073', 'Message from Communication System', UASSIST_GROUP));
+        detail.put('timestamp', 100000000000L);
+        Response r = post(detail);
+
+        Assert.areEqual(200, r.statusCode, r.message);
+        Assert.areEqual('processed', r.outcome, r.message);
+        Assert.areEqual(Datetime.newInstance(100000000000L), logs()[0].Event_Timestamp__c);
+    }
+
+    @isTest
+    static void zeroEnvelopeTimestamp_isAccepted() {
+        Map<String, Object> detail = envelope(MESSAGE_CREATED,
+            messagePayload('31074', 'Message from Communication System', UASSIST_GROUP));
+        detail.put('timestamp', 0);
+        Response r = post(detail);
+
+        Assert.areEqual(200, r.statusCode, r.message);
+        Assert.areEqual('processed', r.outcome, r.message);
+        Assert.areEqual(Datetime.newInstance(0L), logs()[0].Event_Timestamp__c);
     }
 
     @isTest
@@ -791,6 +816,7 @@ private class NucleusEventServiceTest {
         Response r = post(envelope(MESSAGE_CREATED,
             messagePayload('31071', 'Message from Communication System', UASSIST_GROUP)));
 
+        Assert.areEqual(200, r.statusCode, r.message);
         Assert.areEqual('processed', r.outcome, r.message);
         Assert.areEqual(Datetime.newInstance(1764150000L * 1000L), logs()[0].Event_Timestamp__c);
     }
@@ -803,5 +829,8 @@ private class NucleusEventServiceTest {
         assertInvalid(detail, 'timestamp beyond the supported date range');
         detail.put('timestamp', -1);
         assertInvalid(detail, 'negative timestamp');
+        // Largest value still read as seconds: multiplied to milliseconds it is past year 4000.
+        detail.put('timestamp', 99999999999L);
+        assertInvalid(detail, 'largest seconds value below the milliseconds threshold');
     }
 }

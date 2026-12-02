@@ -29,9 +29,9 @@ Body: `{ "outcome": "...", "message": "...", "eventLogId": "..." }`
 | 200 | `stale_ignored` | Returned event older than the one already applied to that order. Field untouched. | No |
 | 400 | `invalid` | Malformed JSON, unsupported `eventType`, missing required fields, or a malformed `receiverEmail` address. Nothing stored. | No |
 | 409 | `order_not_found` | Returned event for an `orderId__c` that does not exist in Salesforce yet. Logged as `Order Not Found`; EventBridge retries, and the event is applied once the order syncs. If it never syncs, it ends in the dead-letter queue. | Yes |
-| 409 | `concurrent_delivery` | Another delivery of the same `eventType` + `payload.messageEventId` arrived at the same time and has not completed. Nothing done; the retry is answered `duplicate` or processed. | Yes |
+| 409 | `concurrent_delivery` | Another delivery of the same `eventType` + `payload.messageEventId` arrived at the same time, as its first delivery, and has not completed. Nothing done; the retry is answered `duplicate` or processed. Redeliveries of an event already logged as `Failed` or `Order Not Found` do not get this code: they wait on that log row's lock until the other delivery finishes. | Yes |
 | 422 | `ambiguous_order` | More than one order has that `orderId__c`. Logged as `Failed`. | No |
-| 500 | `error` | Unexpected failure (for example the email could not be sent, or a database error during processing, including a duplicate-value error raised by order automation). Nothing applied; logged as `Failed`. | Yes |
+| 500 | `error` | Unexpected failure (for example the email could not be sent, or a database error during processing, including a duplicate-value error raised by order automation, or a lock wait that timed out under concurrent deliveries). Nothing applied; logged as `Failed`. | Yes |
 
 ## Rules
 

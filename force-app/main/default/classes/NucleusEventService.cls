@@ -44,7 +44,8 @@ public without sharing class NucleusEventService {
         '^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(\\.\\d+)?(Z|[+-]\\d{2}:?\\d{2})$');
     private static final Pattern SAFE_HTTPS_URL = Pattern.compile('^https://[^\\s"\'<>`]+$');
     private static final Pattern EMAIL_ADDRESS = Pattern.compile('^[^\\s@,;<>"]+@[^\\s@,;<>"]+\\.[^\\s@,;<>"]+$');
-    // Envelope timestamps at or above this value are epoch milliseconds (as seconds they would be past year 5000).
+    // Envelope timestamps are documented as epoch seconds. 1e11 seconds is about year 5138, past the latest
+    // Date/Time value (year 4000), so a value at or above it can only be epoch milliseconds.
     private static final Long MILLIS_THRESHOLD = 100000000000L;
     // Latest value a Salesforce Date/Time field accepts.
     private static final Long MAX_EPOCH_MILLIS = Datetime.newInstanceGmt(4000, 12, 31, 23, 59, 59).getTime();
@@ -123,6 +124,8 @@ public without sharing class NucleusEventService {
 
         Savepoint sp = Database.setSavepoint();
         try {
+            // An existing row is locked: a concurrent redelivery of a Failed / Order Not Found row waits here
+            // until this transaction ends. A first delivery has no row to lock, so claim() inserts it.
             List<Nucleus_Event__c> existing = [
                 SELECT Id, Status__c FROM Nucleus_Event__c
                 WHERE Event_Key__c = :event.eventKey
@@ -133,11 +136,6 @@ public without sharing class NucleusEventService {
                 return new Result(200, OUTCOME_DUPLICATE,
                     'Event ' + event.eventKey + ' was already processed (' + existing[0].Status__c + ').',
                     existing[0].Id);
-            }
-            if (existing.isEmpty() && Test.isRunningTest() && simulateConcurrentCommitStatus != null) {
-                Nucleus_Event__c concurrent = newLog(event);
-                concurrent.Status__c = simulateConcurrentCommitStatus;
-                Database.insert(concurrent, true, AccessLevel.SYSTEM_MODE);
             }
             if (existing.isEmpty()) {
                 Result concurrentResult = claim(event);
@@ -286,12 +284,7 @@ public without sharing class NucleusEventService {
             return new Result(200, OUTCOME_STALE, log.Status_Detail__c, log.Id);
         }
 
-        if (Test.isRunningTest() && simulateUnrelatedDuplicateValue) {
-            Database.insert(new List<Nucleus_Event__c>{
-                new Nucleus_Event__c(Event_Key__c = 'test|unrelated-duplicate', Status__c = STATUS_FAILED),
-                new Nucleus_Event__c(Event_Key__c = 'test|unrelated-duplicate', Status__c = STATUS_FAILED)
-            }, true, AccessLevel.SYSTEM_MODE);
-        }
+        testHookBeforeOrderUpdate();
         target.uassistReturned__c = event.returnedValue;
         target.uassistReturnedAt__c = event.eventTimestamp;
         Database.update(target, true, AccessLevel.SYSTEM_MODE);
@@ -508,6 +501,7 @@ public without sharing class NucleusEventService {
      * retries (409). Returns null when this delivery owns the key.
      */
     private static Result claim(NucleusEvent event) {
+        testHookBeforeClaim(event);
         Nucleus_Event__c claimRow = newLog(event);
         // Only committed together with the final status; a rollback removes it.
         claimRow.Status__c = STATUS_FAILED;
@@ -533,6 +527,29 @@ public without sharing class NucleusEventService {
         return new Result(409, OUTCOME_CONCURRENT,
             'Event ' + event.eventKey + ' was received by a concurrent delivery that did not complete; retry.',
             current.isEmpty() ? null : current[0].Id);
+    }
+
+    // ------------------------------------------------------------------ test hooks (no-ops outside tests)
+
+    /** Commits the row of a simulated concurrent delivery (see simulateConcurrentCommitStatus). */
+    private static void testHookBeforeClaim(NucleusEvent event) {
+        if (!Test.isRunningTest() || simulateConcurrentCommitStatus == null) {
+            return;
+        }
+        Nucleus_Event__c concurrent = newLog(event);
+        concurrent.Status__c = simulateConcurrentCommitStatus;
+        Database.insert(concurrent, true, AccessLevel.SYSTEM_MODE);
+    }
+
+    /** Raises an unrelated DUPLICATE_VALUE DmlException (see simulateUnrelatedDuplicateValue). */
+    private static void testHookBeforeOrderUpdate() {
+        if (!Test.isRunningTest() || !simulateUnrelatedDuplicateValue) {
+            return;
+        }
+        Database.insert(new List<Nucleus_Event__c>{
+            new Nucleus_Event__c(Event_Key__c = 'test|unrelated-duplicate', Status__c = STATUS_FAILED),
+            new Nucleus_Event__c(Event_Key__c = 'test|unrelated-duplicate', Status__c = STATUS_FAILED)
+        }, true, AccessLevel.SYSTEM_MODE);
     }
 
     /** Only used around the claim insert, where Event_Key__c is the only unique field written. */
