@@ -256,3 +256,239 @@ To confirm with SFDC: that orderId__c holds the nucleus id on both the uAssist a
 # UDC-6008
 - Title: SFDC | Send email for the given message body triggered from AWS events
 - Description: SFDC sends an email with the given message body when triggered by an AWS event.
+
+
+# UDC-6009
+- Title: INFRA | Configure AWS event bus for email trigger and Return to uAssist / CRB actions
+- Description: Configure the AWS event bus to publish email trigger events and Return to uAssist / Return to CRB actions (UDC-5951).
+
+- Context
+orchestration-service publishes two new events to EventBridge. SFDC consumes them (UDC-5953):
+
+nucleus.message.created sends the team emails, including the return emails.
+
+nucleus.uassistOrder.returned only updates uassistReturned__c, one event per order (uAssist and aligner). No email.
+
+order-service tells orchestration about each return through a new internal endpoint.
+
+Backend PRs: orchestration-service #187, order-service #361. DB seed: ulab-db-schemas #366 (UDC-6011).
+
+Merge and deploy order: #366, then #187, then #361.
+
+Environment values (including the new UDESIGN_CLOUD_BASE_URL): UDC-6010.
+
+- 1. Event bus and routing
+Bus: event-stream-bus. The orchestration IAM policy (cloudformation.yml) allows events:PutEvents only on this bus.
+
+New events, both with Source = nucleus-platform and DetailType = the event type:
+
+nucleus.message.created
+
+nucleus.uassistOrder.returned
+
+Add them to the rule that routes the existing nucleus.uassistOrder.statusChanged events to SFDC, or create a rule with this pattern:
+
+
+
+{
+  "source": ["nucleus-platform"],
+  "detail-type": ["nucleus.message.created", "nucleus.uassistOrder.returned"]
+}
+- 4. SQS dead-letter queue
+A notification that still fails after its retries goes to the existing orchestration-service-dlq with payload.kind = "notification_event". The existing sqs:SendMessage permission covers it. retry_from_dlq can now replay these entries.
+
+- 5. Gateway / OPA
+New internal endpoint, called by order-service with the user's forwarded token:
+
+POST /shared/v1/org/{org_id}/orchestration/orders/{aligner_order_id}/return-notify
+
+The path falls under the existing OPA orchestration + orders rule. No policy change is needed.
+
+Please confirm the tokens that make returns hold orchestrationRequiredPermission for the org: uFab CRB users, weDesign uAssist users, and the SFDC m2m client. Otherwise the gateway refuses the call (403 in the order-service worker log).
+
+- 6. Logging
+Each event writes one CloudWatch line in orchestration-service, searchable by UDC-5951 plus eventId: <messageEventId> or case: <case id>. It holds ids, the team address, order ids, subject/body lengths and a short body hash only; no message text or sender name/email. A returned line also carries fieldValue (the order id) and uassistReturned__c.
+
+- Event 1: nucleus.message.created (email)
+Sent for each internal V2 message posted to a team lane (uAssist Team, CRB Team, Training Team, CS Team). It is never sent for doctor-facing messages, the "All" audience, or system messages. The reason typed for a Return to uAssist / CRB arrives as this event.
+
+Field
+
+Type
+
+Meaning
+
+messageEventId
+
+string
+
+Nucleus message id (message_feed.id). Duplicate-check key.
+
+emailHeader
+
+string
+
+Email subject. Message from Communication System, or Case returned to uAssist / Case returned to CRB when the message is the reason for a return the sender just made.
+
+senderName
+
+string
+
+First and last name of the person who posted.
+
+senderEmail
+
+string
+
+Their email. May be empty.
+
+senderRole
+
+string
+
+uAssist Team, CRB Team, Training Team, CS Team, or Internal User for staff with no team mapping.
+
+receiverTeam
+
+string
+
+The team the message was sent to.
+
+receiverEmail
+
+string
+
+Where to send the email: the team group address from app_kind MESSAGE_AUDIENCE_EMAIL (per environment; mailinator test inboxes in QA). For a reply, it is the original sender's own email instead.
+
+messageSubject
+
+string
+
+The message subject. May be empty.
+
+messageBody
+
+string
+
+The message text.
+
+uassistOrderId
+
+number or null
+
+Nucleus id (app_order.id) of the case's latest live uAssist order.
+
+sfdcuAssistOrderId
+
+string or null
+
+SFDC id of that uAssist order (types uAssist, Refinement / Retainer / Bracket Removal Uassist). SFDC builds the record link.
+
+alignerOrderId
+
+number or null
+
+Nucleus id (app_order.id) of the case's aligner order (parent order null).
+
+sfdcAlignerOrderId
+
+string or null
+
+SFDC id of that aligner order. SFDC builds the record link.
+
+clinicalViewUrl
+
+string
+
+uDesign Cloud link to the case, e.g. https://qa.udesign.cloud/clinical/patient/<patient id>/case/<case id>/treat. Host comes from UDESIGN_CLOUD_BASE_URL (UDC-6010). May be empty.
+
+Cancelled, Inactive, Quote and voided orders are never picked for the order fields.
+
+- Event 2: nucleus.uassistOrder.returned (field update only)
+Sent when a user clicks Return to uAssist or Return to CRB and the order flag actually changes. Two events per return, one for the uAssist order and one for the aligner order, published right after the return is saved.
+
+Field
+
+Type
+
+Meaning
+
+messageEventId
+
+string
+
+<order id>:<0 or 1>:<update time>. Duplicate-check key.
+
+fieldName
+
+string
+
+Always orderId__c.
+
+fieldValue
+
+string
+
+Nucleus id of the order to update.
+
+uassistReturned__c
+
+boolean
+
+true = returned to uAssist, false = returned to CRB.
+
+eventTimestamp
+
+string
+
+ISO-8601 UTC time the return was saved.
+
+- Acceptance criteria
+Both new event types reach SFDC from event-stream-bus in QA.
+
+QA and prod orchestration publish to event-stream-bus (confirmed in the deployment config or CloudWatch).
+
+Both Celery workers run in QA and prod.
+
+A return made from uFab, weDesign and SFDC reaches orchestration's return-notify without a 403.
+
+Each return produces two returned events (uAssist order and aligner order) in CloudWatch and at SFDC.
+
+A forced publish failure lands in orchestration-service-dlq as a notification_event entry.
+
+message.created payloads carry uassistOrderId and alignerOrderId, and clinicalViewUrl starts with the uDesign Cloud web host, not apis.
+
+
+
+# SAMPLE nucleus.message.created
+You'll receive the nucleus.message.created event once per message to trigger an email notification. 
+
+payload: {
+  "messageEventId": "30995",
+  "emailHeader": "Message from Communication System",
+  "senderName": "SQA CM",
+  "senderEmail": "sqacm@ulabsystems.com",
+  "senderRole": "CRB Team",
+  "receiverTeam": "uAssist Team",
+  "receiverEmail": "uassist@mailinator.com",
+  "messageSubject": "",
+  "messageBody": "test message from local to test the notification- to uassist from crb",
+  "uassistOrderId": 1346197,
+  "sfdcuAssistOrderId": "a0FRK00000Hstdd2AB",
+  "alignerOrderId": 1346217,
+  "sfdcAlignerOrderId": "a0FRK00000HyIBe2AN",
+  "clinicalViewUrl": "https://qa.udesign.cloud/clinical/patient/90288/case/642575/treat"
+}
+
+# SAMPLE nucleus.uassistOrder.returned
+"uassistReturned__c": true, is the value to update in SFDC. 
+The nucleus.uassistOrder.returned event will be triggered twice to update both orders: uAssist and Aligner when we do return to uAssist/CRB actions.
+
+ payload: {
+  "messageEventId": "1346223:0:2026-11-27T16:31:58+00:00",
+  "fieldName": "orderId__c",
+  "fieldValue": "1346223",
+  "uassistReturned__c": false,
+  "eventTimestamp": "2026-11-27T16:31:58+00:00"
+}
+ 
