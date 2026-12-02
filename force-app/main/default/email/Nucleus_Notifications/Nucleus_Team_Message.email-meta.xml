@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EmailTemplate xmlns="http://soap.sforce.com/2006/04/metadata">
+    <available>true</available>
+    <description>UDC-5952 / UDC-6008: team email for nucleus.message.created (normal messages and the Return to uAssist / Return to CRB reason). Merge source: Nucleus_Event__c, sent by NucleusEventService.</description>
+    <encodingKey>UTF-8</encodingKey>
+    <name>Nucleus Team Message</name>
+    <style>none</style>
+    <subject>{!Nucleus_Event__c.Email_Header__c}</subject>
+    <type>custom</type>
+    <uiType>Aloha</uiType>
+</EmailTemplate>

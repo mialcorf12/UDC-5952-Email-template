@@ -1,0 +1,19 @@
+<html>
+<body style="font-family: Arial, Helvetica, sans-serif; font-size: 14px; color: #222222;">
+<p style="font-size: 16px;"><strong>{!Nucleus_Event__c.Email_Header__c}</strong></p>
+<table cellpadding="4" cellspacing="0" border="0" style="font-family: Arial, Helvetica, sans-serif; font-size: 14px;">
+<tr><td style="vertical-align: top;"><strong>From:</strong></td><td>{!Nucleus_Event__c.Sender_Name__c} ({!Nucleus_Event__c.Sender_Role__c})</td></tr>
+<tr><td style="vertical-align: top;"><strong>To team:</strong></td><td>{!Nucleus_Event__c.Receiver_Team__c}</td></tr>
+<tr><td style="vertical-align: top;"><strong>Subject:</strong></td><td>{!Nucleus_Event__c.Message_Subject__c}</td></tr>
+</table>
+<p><strong>Message:</strong></p>
+<div style="padding: 8px; border-left: 3px solid #cccccc;">{!Nucleus_Event__c.Message_Body__c}</div>
+<p><strong>Links:</strong></p>
+<ul>
+<li>Clinical view: <a href="{!Nucleus_Event__c.Clinical_View_Url__c}">{!Nucleus_Event__c.Clinical_View_Url__c}</a></li>
+<li>uAssist order: <a href="{!Nucleus_Event__c.uAssist_Order_Url__c}">{!Nucleus_Event__c.uAssist_Order_Url__c}</a></li>
+<li>Aligner order: <a href="{!Nucleus_Event__c.Aligner_Order_Url__c}">{!Nucleus_Event__c.Aligner_Order_Url__c}</a></li>
+</ul>
+<p style="font-size: 12px; color: #777777;">Sent by Salesforce from the Nucleus communication system. Reply to this email to answer the sender.</p>
+</body>
+</html>
