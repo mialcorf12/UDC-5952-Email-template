@@ -46,6 +46,10 @@ public without sharing class NucleusEventService {
     @TestVisible
     static List<Messaging.SingleEmailMessage> sentEmails = new List<Messaging.SingleEmailMessage>();
 
+    /** Test seam: makes the email send fail so the rollback / Failed / redelivery path can be tested. */
+    @TestVisible
+    static Boolean simulateSendFailure = false;
+
     /** Outcome of one delivery; NucleusEventResource maps it to the HTTP response. */
     public class Result {
         public Integer statusCode;
@@ -94,6 +98,9 @@ public without sharing class NucleusEventService {
             event = parse(body);
         } catch (InvalidPayloadException e) {
             return new Result(400, OUTCOME_INVALID, e.getMessage(), null);
+        } catch (Exception e) {
+            // Any other parsing problem (for example a numeric overflow) is also a bad payload.
+            return new Result(400, OUTCOME_INVALID, 'Invalid payload: ' + e.getMessage(), null);
         }
 
         Savepoint sp = Database.setSavepoint();
@@ -205,8 +212,14 @@ public without sharing class NucleusEventService {
         if (String.isBlank(asString(event.payload.get('emailHeader')))) {
             throw new InvalidPayloadException('Missing payload.emailHeader.');
         }
-        if (recipients(asString(event.payload.get('receiverEmail'))).isEmpty()) {
+        List<String> to = recipients(asString(event.payload.get('receiverEmail')));
+        if (to.isEmpty()) {
             throw new InvalidPayloadException('Missing payload.receiverEmail.');
+        }
+        for (String address : to) {
+            if (!EMAIL_ADDRESS.matcher(address).matches()) {
+                throw new InvalidPayloadException('payload.receiverEmail contains an invalid address: ' + address);
+            }
         }
     }
 
@@ -230,7 +243,8 @@ public without sharing class NucleusEventService {
             log.Status__c = STATUS_ORDER_NOT_FOUND;
             log.Status_Detail__c = 'No uLab_Order__c with orderId__c = ' + event.fieldValue + '.';
             upsertLog(log);
-            return new Result(404, OUTCOME_ORDER_NOT_FOUND, log.Status_Detail__c, log.Id);
+            // 409 (not 404): EventBridge API destinations retry 409, so the event is applied once the order syncs.
+            return new Result(409, OUTCOME_ORDER_NOT_FOUND, log.Status_Detail__c, log.Id);
         }
         if (orders.size() > 1) {
             log.Status__c = STATUS_FAILED;
@@ -321,6 +335,9 @@ public without sharing class NucleusEventService {
             mail.setOrgWideEmailAddressId(oweaId);
         }
         mail.setSaveAsActivity(false);
+        if (Test.isRunningTest() && simulateSendFailure) {
+            throw new EmailException('Simulated send failure.');
+        }
         sentEmails.add(mail);
         Messaging.sendEmail(new List<Messaging.SingleEmailMessage>{ mail }, true);
 
@@ -425,11 +442,25 @@ public without sharing class NucleusEventService {
         Database.upsert(log, Nucleus_Event__c.Event_Key__c, true, AccessLevel.SYSTEM_MODE);
     }
 
-    /** After a rollback: records the failure on the event's log row so the redelivery is processed again. */
+    /**
+     * After a rollback: records the failure on the event's log row so the redelivery is processed again.
+     * A concurrent delivery may have committed a terminal row meanwhile; it is never overwritten.
+     */
     private static Result fail(NucleusEvent event, Exception e) {
         String detail = e.getTypeName() + ': ' + e.getMessage();
         Id logId;
         try {
+            List<Nucleus_Event__c> current = [
+                SELECT Id, Status__c FROM Nucleus_Event__c
+                WHERE Event_Key__c = :event.eventKey
+                WITH SYSTEM_MODE
+                LIMIT 1 FOR UPDATE
+            ];
+            if (!current.isEmpty() && TERMINAL_STATUSES.contains(current[0].Status__c)) {
+                return new Result(200, OUTCOME_DUPLICATE,
+                    'Event ' + event.eventKey + ' was processed by a concurrent delivery (' + current[0].Status__c + ').',
+                    current[0].Id);
+            }
             Nucleus_Event__c log = newLog(event);
             log.Status__c = STATUS_FAILED;
             log.Status_Detail__c = truncate(detail + '\n' + e.getStackTraceString(), Nucleus_Event__c.Status_Detail__c);
@@ -444,8 +475,9 @@ public without sharing class NucleusEventService {
     private static Boolean isDuplicateKey(DmlException e) {
         for (Integer i = 0; i < e.getNumDml(); i++) {
             StatusCode code = e.getDmlType(i);
-            if ((code == StatusCode.DUPLICATE_VALUE || code == StatusCode.DUPLICATE_EXTERNAL_ID)
-                    && e.getMessage().contains('Event_Key__c')) {
+            // Event_Key__c is the only unique field written in this transaction; the platform message
+            // does not always name the field, so the status code alone identifies the duplicate key.
+            if (code == StatusCode.DUPLICATE_VALUE || code == StatusCode.DUPLICATE_EXTERNAL_ID) {
                 return true;
             }
         }

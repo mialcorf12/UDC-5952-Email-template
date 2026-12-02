@@ -446,12 +446,13 @@ private class NucleusEventServiceTest {
     // ------------------------------------------------- S7: order not found / ambiguous
 
     @isTest
-    static void orderNotFound_returns404_thenRedeliveryAfterSyncIsProcessed() {
+    static void orderNotFound_returns409SoEventBridgeRetries_thenRedeliveryAfterSyncIsProcessed() {
         Map<String, Object> detail = envelope(RETURNED, returnedPayload('9999999', true, '2026-11-26T20:32:43+00:00'));
 
         Response missing = post(detail);
 
-        Assert.areEqual(404, missing.statusCode, missing.message);
+        // EventBridge API destinations retry 409 (not 404): the order may not be synced yet.
+        Assert.areEqual(409, missing.statusCode, missing.message);
         Assert.areEqual('order_not_found', missing.outcome);
         List<Nucleus_Event__c> rows = logs();
         Assert.areEqual(1, rows.size());
@@ -472,6 +473,41 @@ private class NucleusEventServiceTest {
         Assert.areEqual('Processed', rows[0].Status__c);
         Assert.areEqual(synced.Id, rows[0].Returned_Order__c);
         Assert.isTrue(order('9999999').uassistReturned__c);
+        Assert.areEqual(0, NucleusEventService.sentEmails.size());
+    }
+
+    // ------------------------------------------------- S6: equal timestamps, S10: CRB return logs
+
+    @isTest
+    static void equalTimestamp_isApplied() {
+        String ts = '2026-11-27T16:31:58+00:00';
+        post(envelope(RETURNED, returnedPayload(RETURN_UASSIST_NUCLEUS_ID, true, ts)));
+
+        Response r = post(envelope(RETURNED, returnedPayload(RETURN_UASSIST_NUCLEUS_ID, false, ts)));
+
+        Assert.areEqual(200, r.statusCode, r.message);
+        Assert.areEqual('processed', r.outcome, r.message);
+        Assert.isFalse(order(RETURN_UASSIST_NUCLEUS_ID).uassistReturned__c);
+        Assert.areEqual(2, logs().size());
+    }
+
+    @isTest
+    static void returnToCrb_logsBothOrdersProcessed_andSendsNoEmail() {
+        String ts = '2026-11-27T16:31:58+00:00';
+
+        Response a = post(envelope(RETURNED, returnedPayload(RETURN_UASSIST_NUCLEUS_ID, false, ts)));
+        Response b = post(envelope(RETURNED, returnedPayload(RETURN_ALIGNER_NUCLEUS_ID, false, ts)));
+
+        Assert.areEqual(200, a.statusCode, a.message);
+        Assert.areEqual(200, b.statusCode, b.message);
+        List<Nucleus_Event__c> rows = logs();
+        Assert.areEqual(2, rows.size());
+        for (Nucleus_Event__c l : rows) {
+            Assert.areEqual('Processed', l.Status__c);
+        }
+        Assert.areEqual(orderId(RETURN_UASSIST_NUCLEUS_ID), rows[0].Returned_Order__c);
+        Assert.areEqual(orderId(RETURN_ALIGNER_NUCLEUS_ID), rows[1].Returned_Order__c);
+        Assert.areEqual(0, Limits.getEmailInvocations());
         Assert.areEqual(0, NucleusEventService.sentEmails.size());
     }
 
@@ -592,8 +628,10 @@ private class NucleusEventServiceTest {
 
     @isTest
     static void emailSendFailure_returns500_rollsBackAndLogsFailed() {
+        NucleusEventService.simulateSendFailure = true;
         Response r = post(envelope(MESSAGE_CREATED,
-            messagePayload('31030', 'Message from Communication System', 'not an email address')));
+            messagePayload('31030', 'Message from Communication System', UASSIST_GROUP)));
+        NucleusEventService.simulateSendFailure = false;
 
         Assert.areEqual(500, r.statusCode, r.message);
         Assert.areEqual('error', r.outcome);
@@ -601,6 +639,7 @@ private class NucleusEventServiceTest {
         Assert.areEqual(1, rows.size());
         Assert.areEqual('Failed', rows[0].Status__c);
         Assert.isNotNull(rows[0].Status_Detail__c);
+        Assert.areEqual(0, NucleusEventService.sentEmails.size(), 'Nothing sent on failure');
 
         // A Failed row is processed again on redelivery.
         Map<String, Object> fixedPayload = messagePayload('31030', 'Message from Communication System', UASSIST_GROUP);
@@ -611,6 +650,20 @@ private class NucleusEventServiceTest {
     }
 
     // ------------------------------------------------- 400 invalid payloads
+
+    @isTest
+    static void malformedReceiverEmail_is400AndSendsNothing() {
+        assertInvalid(envelope(MESSAGE_CREATED,
+            messagePayload('31050', 'Message from Communication System', 'uassist@mailinator.com, not an email')),
+            'malformed recipient');
+    }
+
+    @isTest
+    static void hugeEnvelopeTimestamp_is400() {
+        Map<String, Object> detail = envelope(RETURNED, returnedPayload(RETURN_UASSIST_NUCLEUS_ID, true, '2026-11-26T20:32:43Z'));
+        assertInvalid(JSON.serialize(detail).replace('"timestamp":1764150000', '"timestamp":99999999999999999999999'),
+            'timestamp overflow');
+    }
 
     @isTest
     static void invalidEnvelopes_return400AndWriteNoLog() {

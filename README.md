@@ -13,7 +13,7 @@ AWS routing is UDC-6009 (not in this repository). This document is the contract 
 
 - **URL:** `POST https://<my-domain>/services/apexrest/nucleus/events`
   - QA: `https://ulab--staging.sandbox.my.salesforce.com/services/apexrest/nucleus/events`
-- **Auth:** OAuth as the integration user (`API User`), same connection used for the existing `nucleus.uassistOrder.statusChanged` updates. The user needs permission set `Nucleus_Event_Integration`.
+- **Auth:** OAuth as the integration user (`API User`), same connection used for the existing `nucleus.uassistOrder.statusChanged` updates. Assign permission set `Nucleus_Event_Integration` (Apex class access). The real gate is the OAuth token: `API User` has the uLab SysAdmin profile, and the service runs in system mode, so whoever holds that token can send these emails and set `uassistReturned__c` on any order.
 - **Body:** the EventBridge `detail` object as published by Nucleus (`{ id, timestamp, eventType, source, message, userContext, payload, priority }`). A full EventBridge event (with a `detail` object) is also accepted and unwrapped.
 - **Header:** `Content-Type: application/json`.
 - **Case:** `eventType` must match exactly (`nucleus.message.created`, `nucleus.uassistOrder.returned`); any other value or casing is rejected with 400.
@@ -27,15 +27,15 @@ Body: `{ "outcome": "...", "message": "...", "eventLogId": "..." }`
 | 200 | `processed` | Email sent or order updated. | No |
 | 200 | `duplicate` | Same `eventType` + `payload.messageEventId` already processed. Nothing done. | No |
 | 200 | `stale_ignored` | Returned event older than the one already applied to that order. Field untouched. | No |
-| 400 | `invalid` | Malformed JSON, unsupported `eventType`, or missing required fields. Nothing stored. | No |
-| 404 | `order_not_found` | Returned event for an `orderId__c` that does not exist in Salesforce. Logged; a redelivery is processed again. | No |
+| 400 | `invalid` | Malformed JSON, unsupported `eventType`, missing required fields, or a malformed `receiverEmail` address. Nothing stored. | No |
+| 409 | `order_not_found` | Returned event for an `orderId__c` that does not exist in Salesforce yet. Logged as `Order Not Found`; EventBridge retries, and the event is applied once the order syncs. If it never syncs, it ends in the dead-letter queue. | Yes |
 | 422 | `ambiguous_order` | More than one order has that `orderId__c`. Logged as `Failed`. | No |
 | 500 | `error` | Unexpected failure (for example the email could not be sent). Nothing applied; logged as `Failed`. | Yes |
 
 ## Rules
 
 - **Duplicate check:** key = `eventType` + `|` + `payload.messageEventId` (`Nucleus_Event__c.Event_Key__c`, unique). The envelope `id` is not used, because it changes on every publish.
-- **Order of returns:** each order stores the last applied `eventTimestamp` in `uassistReturnedAt__c`. A returned event with an older `eventTimestamp` is ignored.
+- **Order of returns:** each order stores the last applied `eventTimestamp` in `uassistReturnedAt__c`. A returned event with an older `eventTimestamp` is ignored; an equal one is applied (the later delivery wins, at second precision).
 - **Email (message event):**
   - To `receiverEmail`, with `emailHeader` as the subject.
   - Reply-To is `senderEmail` when present and well formed. A malformed `senderEmail` is noted on the log and the email is sent without Reply-To.
@@ -49,7 +49,7 @@ Body: `{ "outcome": "...", "message": "...", "eventLogId": "..." }`
 |---|---|
 | From address and template | Custom Metadata `Nucleus_Event_Setting__mdt` → record `Default` (`Org_Wide_Email_Address__c`, `Email_Template__c`). |
 | Email wording | Classic email template `Nucleus_Team_Message` (folder `Nucleus Notifications`). Admins can edit it without a deploy. |
-| Event log | Object `Nucleus_Event__c`, with one row per event and its `Status__c`: `Processed`, `Stale Ignored`, `Order Not Found` or `Failed`. |
+| Event log | Object `Nucleus_Event__c`, with one row per event and its `Status__c`: `Processed`, `Stale Ignored`, `Order Not Found` or `Failed`. A failure never overwrites a row another delivery already marked `Processed` or `Stale Ignored`. |
 
 ## Deploy
 
